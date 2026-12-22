@@ -1,0 +1,8 @@
+# CONFIG.yaml — per-project framework configuration (one home per fact; ICM factory layer)
+# Owner ruling 2026-08-17: all launched workflows/sub-agents run Opus 4.8 —
+# never Fable, never Opus 5. The entry session's own model is the user's seat
+# choice and is NOT governed by this key. Exact model ID below follows the
+# documented claude-opus-* pattern; correct here (single home) if the vendor
+# string differs — agents/*.md frontmatter mirrors it and CLAUDE.md only points.
+dispatch:
+  model: claude-opus-4-8

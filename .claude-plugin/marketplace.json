@@ -1,0 +1,18 @@
+{
+  "name": "production-framework",
+  "description": "Enterprise multi-tenant production framework built on Superpowers",
+  "owner": {
+    "name": "Atyab Rehman"
+  },
+  "plugins": [
+    {
+      "name": "production-framework",
+      "description": "Enterprise multi-tenant production framework — built on Superpowers. Adds tier selection, Gate 3 production-readiness, enterprise-research-first design, regression-scope discipline, and a 7-question plan validator on top of the Superpowers skill cascade.",
+      "version": "2.9.1",
+      "source": "./",
+      "author": {
+        "name": "Atyab Rehman"
+      }
+    }
+  ]
+}

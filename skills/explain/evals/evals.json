@@ -1,0 +1,26 @@
+{
+  "skill_name": "explain",
+  "evals": [
+    {
+      "id": 0,
+      "name": "rls-org-isolation",
+      "prompt": "How does RLS stop one org from seeing another org's tasks in Acme?",
+      "expected_output": "Bold header, then 3-6 flat plain-English bullets naming RLS/JWT only after the idea; no analogy; NO unprompted example block.",
+      "files": []
+    },
+    {
+      "id": 1,
+      "name": "race-condition-concept",
+      "prompt": "Explain what a race condition is \u2014 like the one that made the freshness pill clear itself.",
+      "expected_output": "Minimal factual bullets, no analogy; the pill walkthrough counts as asked-for (the prompt names the incident).",
+      "files": []
+    },
+    {
+      "id": 2,
+      "name": "optimistic-updates-why",
+      "prompt": "Why do we update the UI before the server confirms? Isn't that lying to the user?",
+      "expected_output": "Flat bullets answering the lying concern; plain English before the term; no analogy; NO unprompted example block.",
+      "files": []
+    }
+  ]
+}

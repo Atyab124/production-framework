@@ -1,0 +1,185 @@
+# .framework-state/active-gates.yaml — COMMITTED per-project gate contract.
+# Written by configure-project-gates; read by hooks/pre-tool-use on every
+# PreToolUse event. v2.7.0: this file is config, not runtime state — it is
+# committed (see .gitignore negation) so every clone runs the same gate set
+# (2026-07-03 audit FRICTION-41).
+schema_version: 1
+last_configured: "2026-08-17T08:24:00Z"
+catalog_version: "1"
+configured_by: configure-project-gates
+configured_for: "production-framework v2.9.1 (meta)"
+# 2026-08-17 periodic re-run (inline, post-v2.9.1): NO activation changes —
+# 12/12 universal floor, 0/10 stack-conditional, 18/25 configurable unchanged.
+# The three 2026-08-16 queued retunes SHIPPED in v2.9.0 (merge d83a4d9) plus a
+# same-day v2.9.1 (merge 5ab63e2: bypass-token positional match, redirect-aware
+# read fast path, wrapper-args classification); plugin installed 2.9.1 (live on
+# session restart). Bypass telemetry reviewed with the phantom discount (BUG
+# 2026-08-17: 2 of the 4 same-day bypass entries were documentation text hitting
+# the 2.8.0 substring scanner, not evasion) — no gate crosses any retune
+# threshold. Queued residuals: COMMAND extraction truncation at escaped quotes
+# (QA H-1), read-verb-chained-into-mutation fast path, wrapper leading-\n edge
+# (fails safe). Analysis: docs/plans/2026-08-16-gates-rerun-delta.md +
+# RELEASE-NOTES v2.9.0/v2.9.1.
+
+# Universal floor — always-active, listed for transparency only.
+# The hook activates these regardless of what's in this file.
+universal_floor:
+  - evidence-before-completion
+  - no-fix-without-root-cause
+  - enterprise-citation-rule
+  - active-gates-fresh
+  - heavy-read-dispatch
+  - gate-3-production-check
+  - builder-empty-diff
+  - no-pii-in-logs
+  - data-loss-disclosure
+  - agent-output-file-landed
+  - subagent-scope-write-enforcement
+  - feedback-loop-escalation
+
+# Stack-conditional — 0 of 10 active. Meta-project preset: the framework is
+# not multi-tenant, has no UI surface, ships no migrations, is a plugin not a
+# production service. S-01..S-10 dormant (rationale per CLAUDE.md Active Gates).
+stack_conditional_active: []
+
+# Configurable — 18 of 25 active (meta-project preset, dogfood 2026-05-17,
+# re-ratified 2026-07-03).
+configurable_active:
+  - id: worktree-preflight
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 8
+    reason: "FEEDBACK WORKTREE family (F-V10/11/21/25/27) — 100% recurrence on multi-Builder waves"
+  - id: phase-state-enforcement
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 7
+    reason: "ADR-012; 9/9 enterprise coordinator-layer consensus"
+  - id: builder-execute-verb-scope
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 6
+    reason: "F-V7 — ~83% Sonnet silent no-op recurrence without EXECUTE verb + scope"
+  - id: researcher-citation-freshness
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 6
+    reason: "F-V39 — citations need last_verified + verification_method; >=90d stale re-verified"
+  - id: cycle-selection-before-dispatch
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 4
+    reason: "Routing discipline before any production-framework:* dispatch"
+  - id: researcher-competitor-roster
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 4
+    reason: "Item 1 — research cycles cite each declared competitor or document exclusion"
+  - id: tier-selection-on-task-shape
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 3
+    reason: "ADR-002 D-A bundle; v2.7.0 arms only on task-shaped human prompts"
+  - id: seven-validation-questions
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 3
+    reason: "Tier 2/3 plans blocked from Builder dispatch on BLOCKED answer"
+  - id: architect-no-source-code
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 3
+    reason: "Architect writes outside docs/architecture|adr|cycle-state -> BLOCKED"
+  - id: qa-stage-1-blocks-stage-2
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 3
+    reason: "SP two-stage review discipline; spec compliance before code quality"
+  - id: postmortem-blameless
+    enforcement_mode: block
+    max_per_session: null
+    justification_required: true
+    score: 3
+    reason: "Forbidden blame phrases denied; systemic framing required"
+  - id: parallel-reconciliation
+    enforcement_mode: warn
+    max_per_session: 3
+    justification_required: false
+    score: 2
+    reason: "Item 29 — >=2 parallel returns need reconciliation; v2.7.0 fixes the re-fire loop"
+  - id: find-similar-implementations
+    enforcement_mode: warn
+    max_per_session: 3
+    justification_required: false
+    score: 2
+    reason: "Audit Item 39 — new primitive in shared module -> 4-step search first"
+  - id: regression-scope
+    enforcement_mode: warn
+    max_per_session: 2
+    justification_required: false
+    score: 1
+    reason: "Shared-module changes need regression-scope catalog entry (F-M365-7 realized-risk map)"
+  - id: architect-spectrum-not-binary
+    enforcement_mode: warn
+    max_per_session: 2
+    justification_required: false
+    score: 1
+    reason: "Item 5 — Architect REJECT enumerates disqualifying constraint per category"
+  - id: architect-contract-conventions
+    enforcement_mode: warn
+    max_per_session: 1
+    justification_required: false
+    score: 0
+    reason: "F-V29 — codebase contract conventions section when sibling action files exist"
+  - id: architect-dependency-inventory
+    enforcement_mode: warn
+    max_per_session: 2
+    justification_required: false
+    score: 1
+    reason: "Item 3 — library proposals need dependency-inventory step"
+  - id: security-control-id
+    enforcement_mode: warn
+    max_per_session: 3
+    justification_required: false
+    score: 2
+    reason: "Security findings need OWASP/NIST/SOC2 control ID"
+
+# Dormant — reconsidered on next re-run.
+dormant:
+  - id: incident-response-rollback-first
+    score: -3
+    reason: "Framework has no live production service"
+  - id: researcher-anchor-visual-verification
+    score: -2
+    reason: "No UX anchor binding (F-V31 was project-side)"
+  - id: pm-audit-first
+    score: -1
+    reason: "PM agent not dispatched for framework's own dev (HIGH leverage when PM IS active)"
+  - id: pm-given-when-then
+    score: -2
+    reason: "PM not used + format-prescriptive doesn't fit framework"
+  - id: tdd-iron-law
+    score: -2
+    reason: "No formal unit-test surface for markdown + bash framework (tests/hooks is the exception, covered by CI)"
+  - id: early-playwright-smoke
+    score: -5
+    reason: "No UI surface"
+  - id: quality-gate-phase-close
+    score: -1
+    reason: "Catalog OW-1 (F-V32 framing concern unresolved)"
+
+# Bypass policy (project-wide overrides)
+bypass_policy:
+  log_path: ".framework-state/decision-log.jsonl"
+  require_justification_for_session_wide: true
+  kill_switch_path: ".framework-state/PF_GATES_DISABLED"

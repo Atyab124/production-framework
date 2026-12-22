@@ -1,0 +1,47 @@
+# production-framework CI — v2.7.0 (2026-07-03 audit FRICTION-42).
+# The framework that mandates out-of-session enforcement for downstream
+# projects (F-V16) now runs its own suite on every push: hook syntax, hook
+# regression tests, and the cross-reference lint that keeps counts/ghost-refs
+# from drifting (FRICTION-43).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hook syntax (bash -n)
+        run: |
+          set -e
+          for f in hooks/pre-tool-use hooks/session-start hooks/subagent-stop \
+                   hooks/user-prompt-submit hooks/post-tool-use hooks/stop \
+                   hooks/v2-6-helpers.sh; do
+            bash -n "$f"
+            echo "OK: $f"
+          done
+
+      - name: Hook regression tests
+        run: |
+          set -e
+          bash tests/hooks/scope-parsing.test.sh
+          bash tests/hooks/correlation-and-scope.test.sh
+          bash tests/hooks/v2-7-fixes.test.sh
+          bash tests/hooks/feedback-loop-escalation.test.sh
+          bash tests/hooks/gate-actor-scoping.test.sh
+          bash tests/hooks/bypass-scanner.test.sh
+
+      - name: Structural checks (incl. cross-reference lint)
+        run: bash scripts/structural-check.sh .
+
+      - name: Version parity (plugin.json == marketplace.json)
+        run: |
+          v1=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' .claude-plugin/plugin.json | head -1)
+          v2=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' .claude-plugin/marketplace.json | head -1)
+          echo "plugin: $v1 / marketplace: $v2"
+          [ "$v1" = "$v2" ]

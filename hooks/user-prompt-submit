@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# =============================================================================
+# user-prompt-submit — Production Framework v2.7.0 hook
+#
+# PURPOSE (two jobs):
+#   1. Bookkeeping (v2.0+): update last_user_prompt_at so pre-tool-use can gate
+#      task-shape prompts (ADR-002 D-A bundle). v2.7.0 adds last_prompt_task_shape
+#      so the tier gate arms ONLY on task-shaped human prompts (FEEDBACK §4.1
+#      filters 1+2; F-M365-2; §14.3 over-fire class).
+#   2. QUESTION-CARD INJECTION (v2.7.0, NORTH STAR): when a prompt is task-shaped,
+#      inject a <=10-line question card as additionalContext — the questions an
+#      Opus CTO must ask BEFORE acting, placed at the decision boundary instead
+#      of denied at tool time. Per FEEDBACK NORTH STAR (2026-07-03): "the design
+#      target is question-injection at decision points, not gate-multiplication."
+#
+# CITATIONS (binding rule):
+#   - SP precedent: hooks/session-start (this repo / SP 5.0.7) injects skill
+#     content via hookSpecificOutput.additionalContext at a session boundary;
+#     hooks/subagent-stop (v2.5.0, F-9) proved the same mechanism at an event
+#     boundary. This hook applies the identical mechanism at the prompt boundary.
+#   - Anthropic, Effective context engineering for AI agents: "calibrating it to
+#     the smallest set of high-signal tokens" — the card is <=10 lines, not a
+#     skill body. https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents
+#   - Claude Code hooks documentation: UserPromptSubmit supports
+#     hookSpecificOutput.additionalContext (code.claude.com/docs/en/hooks).
+#
+# CONTRACT:
+#   - Receives UserPromptSubmit event JSON via stdin
+#   - stdout: EITHER nothing (non-task prompts) OR additionalContext JSON (card)
+#   - Exit 0 always; never blocks the prompt
+# =============================================================================
+
+set -euo pipefail
+
+INPUT=$(cat 2>/dev/null || echo "")
+
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+STATE_DIR="${PROJECT_DIR}/.framework-state"
+SESSION_FILE="${STATE_DIR}/session.json"
+
+if [ ! -f "${SESSION_FILE}" ]; then
+  mkdir -p "${STATE_DIR}"
+  cat > "${SESSION_FILE}" <<EOF
+{
+  "session_started_at": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+  "tier_selection_invoked_at": "",
+  "triage_invoked_at": "",
+  "last_user_prompt_at": "",
+  "last_prompt_task_shape": "false"
+}
+EOF
+fi
+
+NOW=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+# ---------------------------------------------------------------------------
+# Filter 1 — system events are never user prompts (F-V9 A2 + F-8)
+# ---------------------------------------------------------------------------
+IS_FILTERED_INPUT=0
+if printf '%s' "${INPUT}" | grep -qE '"prompt"[[:space:]]*:[[:space:]]*"<(system-reminder|task-notification)>'; then
+  IS_FILTERED_INPUT=1
+fi
+
+# ---------------------------------------------------------------------------
+# Filter 2 — continuation directives don't re-arm gates (F-2, broadened per
+# FEEDBACK §4.1: added try/try now/go ahead/don't stop/next/looks good/lgtm)
+# ---------------------------------------------------------------------------
+if [ "${IS_FILTERED_INPUT}" = "0" ]; then
+  if printf '%s' "${INPUT}" | grep -qiE '"prompt"[[:space:]]*:[[:space:]]*"(yes|ok|okay|continue|go|go ahead|sure|yep|proceed|carry on|do it|try|try now|next|lgtm|looks good|don.?t stop|keep going[^"]{0,40}|do as you recommend[^"]{0,40}|make the decision[^"]{0,80}end[- ]?to[- ]?end[^"]{0,20})[.!?]*"[[:space:]]*[,}]'; then
+    IS_FILTERED_INPUT=1
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Task-shape classification (v2.7.0 — FEEDBACK §4.1 filter 3 substrate).
+# A prompt is task-shaped when it contains an imperative work verb. Pure
+# questions ("where is X", "what does Y do") and meta-prompts are NOT
+# task-shaped — the tier gate stays disarmed for them (Routing table in
+# using-production-framework: pure questions need no CTO ceremony).
+# ---------------------------------------------------------------------------
+PROMPT_BODY=$(printf '%s' "${INPUT}" | grep -o '"prompt"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"prompt"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+
+TASK_SHAPE="false"
+CARD_KIND=""
+if [ "${IS_FILTERED_INPUT}" = "0" ] && [ -n "${PROMPT_BODY}" ]; then
+  # v2.9.1 (FRICTION-55 wrapper sub-boundary, live misfire 2026-08-17): a
+  # slash-command prompt carries the invoked skill's BODY in the payload —
+  # classifying that text arms gates off the skill's own vocabulary
+  # (/explain's body contains "failing"/"broken" and classified debug-shaped
+  # on a pure explanation turn). A command invocation classifies by its ARGS
+  # alone: no <command-args> -> never task-shaped (the invocation IS the
+  # routed action); armed-intent and card matching still run against the
+  # args, so "/ask migrate the users table" stays armed.
+  # QA H-2 (v2.9.1 round 2): wrapper detection must be POSITIONAL — the real
+  # harness payload BEGINS with the tag; a prose prompt merely mentioning
+  # <command-name> mid-text must never be treated as a wrapper (substring
+  # detection here silently disarmed the gate on real build/migration
+  # prompts — B1's own class, polarity-reversed).
+  COMMAND_WRAPPER=0
+  if printf '%s' "${PROMPT_BODY}" | grep -qE '^[[:space:]]*<command-(message|name)>'; then
+    COMMAND_WRAPPER=1
+    PROMPT_BODY=$(printf '%s' "${PROMPT_BODY}" | sed -n 's/.*<command-args>\(.*\)<\/command-args>.*/\1/p')
+  fi
+  # v2.9.0 (FRICTION-55 T1): interrogative-lead exemption. A prompt OPENING
+  # with can/should/how/what/why/is/do(es) and ENDING with "?" is question-
+  # shaped even when work verbs appear ("Can I use the ICM skill to build
+  # myself an AI video editor?" armed the tier gate live, 2026-08-16). An
+  # advice turn must not arm a mutation gate. Guard: no trailing "?" means no
+  # exemption — polite imperatives ("Can you build X please.") stay tasks.
+  # PROMPT_BODY is the raw JSON string value, so trailing escapes are the
+  # two-character sequences \n \r \t — strip those plus whitespace first.
+  PROMPT_TAIL=$(printf '%s' "${PROMPT_BODY}" | sed -E 's/(\\n|\\r|\\t|[[:space:]])*$//')
+  # v2.9.0 QA M2 precedence: migrate/deploy/destructive intent OUTRANKS the
+  # exemption — a question-phrased prompt that also asks for a migration,
+  # deploy, or destructive action stays task-armed ("What is the tenancy
+  # model, and then migrate the users table ... and push to prod?"). The
+  # exemption applies only to mutation-free questions; over-arming on a
+  # benign 'delete'-word question costs a card injection, under-arming on a
+  # real migration costs the gate (asymmetric — arm).
+  # QA delta blocker fix: the previous '\b(migrat|deploy|...)\b' put a word
+  # boundary AFTER open stems — 'migrat' is always followed by e/i/o, so that
+  # alternative could NEVER match and migration-phrased interrogatives stayed
+  # disarmed. Stems now open-ended ([a-z]*, matching the :112 card-regex
+  # semantics); same defect fixed for 'to prod' (never matched 'production')
+  # and for the inflections of delete/truncate/destroy/wipe. 'drop' stays
+  # bounded to its verb forms so 'dropdown' questions do not arm.
+  ARMED_INTENT=0
+  if printf '%s' "${PROMPT_BODY}" | grep -qiE '\b(migrat[a-z]*|deploy[a-z]*|delet[a-z]*|truncat[a-z]*|destroy[a-z]*|wipe[a-z]*|drop(s|ped|ping)?\b|push(ing)? to prod[a-z]*|release to prod[a-z]*)'; then
+    ARMED_INTENT=1
+  fi
+  # Order matters: the exemption outranks the non-destructive verb shapes;
+  # then most specific shape first.
+  # v2.9.1: command-wrapper args in interrogative lead need no trailing "?" —
+  # args rarely carry punctuation ("/explain why so many rounds keep failing"
+  # is a question by construction; the no-? guard exists for polite
+  # imperatives in PROSE prompts and stays in force for those below).
+  if [ "${ARMED_INTENT}" = "0" ] && [ "${COMMAND_WRAPPER}" = "1" ] \
+     && printf '%s' "${PROMPT_BODY}" | grep -qiE '^[[:space:]]*(can|should|how|what|why|is|do(es)?|explain|who|where|when|which)\b'; then
+    TASK_SHAPE="false"
+  elif [ "${ARMED_INTENT}" = "0" ] \
+     && printf '%s' "${PROMPT_BODY}" | grep -qiE '^[[:space:]]*(can|should|how|what|why|is|do(es)?)\b' \
+     && printf '%s' "${PROMPT_TAIL}" | grep -qE '\?$'; then
+    TASK_SHAPE="false"
+  elif printf '%s' "${PROMPT_BODY}" | grep -qiE '\b(migrat|backfill|schema change|alter table|add (a )?column|drop (a )?column|drop .{0,30}(column|table|database)|delete .{0,30}database|truncate|(rebuild|recreate) (the )?schema|move (the )?data)'; then
+    TASK_SHAPE="true"; CARD_KIND="migration"
+  elif printf '%s' "${PROMPT_BODY}" | grep -qiE '\b(fix(es|ed|ing)?|debug(s|ged|ging)?|broken|failing|errors?|bugs?|crash(es|ed|ing)?|regress[a-z]*|not working|doesn.?t work|investigat[a-z]*)\b'; then
+    TASK_SHAPE="true"; CARD_KIND="debug"
+  # v2.9.0 QA NOTE-D2-1: same boundary-dead-stem class as the armed-intent
+  # fix above — 'build\b' never matched 'building', 'deploy\b' never matched
+  # 'deploying'. Stems opened or given explicit inflection sets; short stems
+  # whose [a-z]* opening would over-match unrelated words stay bounded
+  # (add->address, creat->creature, ship->shipment).
+  elif printf '%s' "${PROMPT_BODY}" | grep -qiE '\b(build[a-z]*|add(s|ed|ing)?|implement[a-z]*|creat(e|es|ed|ing|ion)|ship(s|ped|ping)?|develop[a-z]*|integrat[a-z]*|wir(e|ed|ing) up|refactor[a-z]*|restructur[a-z]*|extract[a-z]*|consolidat[a-z]*|optimi[sz][a-z]*|speed(ing)? up|harden[a-z]*|audit[a-z]*|pen.?test[a-z]*|deploy[a-z]*|releas(e|es|ed|ing)|edit(s|ed|ing)? the|updat(e|ed|ing) the|rewrit[a-z]*|redesign[a-z]*)\b'; then
+    TASK_SHAPE="true"; CARD_KIND="build"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Session-state update. Timestamps + task-shape flag; read-counter reset on
+# every substantive prompt (v2.7.0 — the heavy-read counter is per-deliverable,
+# and a new human task is a new deliverable; FEEDBACK 2026-07-03 FRICTION-38).
+# ---------------------------------------------------------------------------
+update_field() {
+  local field="$1" value="$2" tmp
+  tmp=$(mktemp)
+  if grep -q "\"${field}\"" "${SESSION_FILE}" 2>/dev/null; then
+    sed -E "s/\"${field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"${field}\": \"${value}\"/" "${SESSION_FILE}" > "${tmp}"
+  else
+    sed -E "s/\\}\$/,\"${field}\": \"${value}\"}/" "${SESSION_FILE}" > "${tmp}"
+  fi
+  mv "${tmp}" "${SESSION_FILE}"
+}
+
+if [ "${IS_FILTERED_INPUT}" = "0" ]; then
+  update_field "last_user_prompt_at" "${NOW}"
+  update_field "last_prompt_task_shape" "${TASK_SHAPE}"
+  # Reset the heavy-read deliverable counter on a new substantive prompt
+  tmp=$(mktemp)
+  if grep -q '"read_count_current_deliverable"' "${SESSION_FILE}" 2>/dev/null; then
+    sed -E "s/\"read_count_current_deliverable\"[[:space:]]*:[[:space:]]*[0-9]+/\"read_count_current_deliverable\": 0/" "${SESSION_FILE}" > "${tmp}"
+    mv "${tmp}" "${SESSION_FILE}"
+  else
+    rm -f "${tmp}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Trigger-audit instrumentation (v2.0.3, preserved)
+# ---------------------------------------------------------------------------
+PROMPT_PREFIX=$(printf '%s' "${PROMPT_BODY}" | head -c 200)
+PROMPT_PREFIX="${PROMPT_PREFIX//\\/\\\\}"
+PROMPT_PREFIX="${PROMPT_PREFIX//\"/\\\"}"
+PROMPT_PREFIX="${PROMPT_PREFIX//$'\n'/\\n}"
+PROMPT_PREFIX="${PROMPT_PREFIX//$'\r'/\\r}"
+PROMPT_PREFIX="${PROMPT_PREFIX//$'\t'/\\t}"
+printf '{"timestamp":"%s","event":"prompt_received","task_shape":"%s","card":"%s","prefix":"%s"}\n' \
+  "${NOW}" "${TASK_SHAPE}" "${CARD_KIND:-none}" "${PROMPT_PREFIX}" >> "${STATE_DIR}/trigger-audit.jsonl"
+
+# ---------------------------------------------------------------------------
+# QUESTION-CARD INJECTION (v2.7.0). One card per task-shaped human prompt.
+# <=10 lines. The card asks; it never blocks. Deny-tier enforcement remains at
+# pre-tool-use for the highest-blast-radius actions only.
+# ---------------------------------------------------------------------------
+if [ "${TASK_SHAPE}" = "true" ]; then
+  case "${CARD_KIND}" in
+    migration)
+      CARD="PF question card (migration-shaped task) — answer before acting:
+1. Is the LIVE baseline verified (schema_migrations + information_schema), not assumed from files-in-repo or a spec? (R57/F-22: 8 recurrences)
+2. Is any doc you are scoping from OLDER than the newest applied migration touching the same objects? (audit-docs != DB)
+3. DEPENDENCY + ACTOR blocks drafted? Privilege envelope checked (managed-platform ALTER limits)?
+4. Phase classified (expand/backfill/cutover/contract) + rollback envelope + data-loss disclosure if irreversible?
+5. Who dry-applies this against a branch/scratch DB before DONE, and who re-verifies at the APP-layer entry point?
+6. Which external snapshot-holders (manifests, OAuth registrations, webhooks, cached env) ingest this config and need re-ingestion?"
+      ;;
+    debug)
+      CARD="PF question card (debug-shaped task) — answer before acting:
+1. Reproduced yet? A bug with no reproduction is a report, not a bug.
+2. Root cause before ANY fix — which cycle/tier does the ROOT CAUSE (not the symptom) put this in?
+3. Will you LIVE-probe the failure site? Side-effects and provider-written rows are NOT proof your code ran (FP-16).
+4. The user's verb constrains the search — what did they literally say happened?
+5. Is your local repro contradicted by a known-good prod signal? Check before declaring prod-fatal.
+6. For a render bug: DOM/geometry evidence FIRST, and verify WHICH duplicate implementation the UI actually imports (R70/FRICTION-28)."
+      ;;
+    *)
+      CARD="PF question card (task-shaped prompt) — answer before acting:
+1. Cycle + tier? (cycle-selection / tier-selection — the hook arms on this prompt)
+2. Does this ALREADY exist? Grep component/action names before building (FRICTION-29 near-rebuilt a shipped feature).
+3. What are ALL the boundaries the critical path crosses (UI -> store -> server action -> DB -> executor), and does the dispatch plan cover every crossing? (§17 N6/N7)
+4. Is this a fork/parallel surface? Enumerate sister files that duplicate the code path (§18 N9).
+5. Who verifies, with what fresh command, at the APP-layer entry point — and what is the rollback?
+6. Is any doc you are scoping from older than the newest change touching the same objects? (audit-docs != DB)
+7. Heavy reads (>3 files for one deliverable) -> dispatch a researcher, don't read in main context."
+      ;;
+  esac
+
+  escape_for_json() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+  }
+  CARD_ESCAPED=$(escape_for_json "${CARD}")
+
+  if [ -n "${CURSOR_PLUGIN_ROOT:-}" ]; then
+    printf '{"additional_context":"%s"}\n' "${CARD_ESCAPED}"
+  elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -z "${COPILOT_CLI:-}" ]; then
+    printf '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"%s"}}\n' "${CARD_ESCAPED}"
+  else
+    printf '{"additionalContext":"%s"}\n' "${CARD_ESCAPED}"
+  fi
+fi
+
+exit 0

@@ -1,0 +1,981 @@
+#!/usr/bin/env bash
+# =============================================================================
+# pre-tool-use — Production Framework v2.4.0 hook
+#
+# Reads .framework-state/active-gates.yaml and enforces the active set of
+# HARD-GATEs per the configure-project-gates skill's output.
+#
+# Three layers of enforcement:
+#   1. Universal floor (hardcoded, always-active) — pre_tool_use class only:
+#        heavy-read-dispatch, no-pii-in-logs, data-loss-disclosure
+#   2. Legacy fixed gates (preserved from v2.0+):
+#        tier-selection, destructive-ops, dep-add
+#   3. Config-driven configurable gates from .framework-state/active-gates.yaml:
+#        Agent/Task gates: worktree-preflight, builder-execute-verb-scope
+#        Write gates: find-similar-implementations
+#
+# Every deny + every bypass writes one JSON line to .framework-state/decision-log.jsonl
+#
+# Three-tier bypass grammar (preserved):
+#   PF_BYPASS=<rule-id>                     per-rule
+#   PF_BYPASS_ALL=1 + PF_BYPASS_REASON      session-wide
+#   .framework-state/PF_GATES_DISABLED      kill switch
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+STATE_DIR="${PROJECT_DIR}/.framework-state"
+SESSION_FILE="${STATE_DIR}/session.json"
+BYPASS_LOG="${STATE_DIR}/bypass-log.jsonl"
+DECISION_LOG="${STATE_DIR}/decision-log.jsonl"
+ACTIVE_GATES="${STATE_DIR}/active-gates.yaml"
+WARN_COUNTS="${STATE_DIR}/warn-counts.json"
+KILL_SWITCH="${STATE_DIR}/PF_GATES_DISABLED"
+
+INPUT=$(cat)
+
+# =============================================================================
+# Helpers (defined before any tool-dispatch logic)
+# =============================================================================
+
+ensure_state_dir() {
+  mkdir -p "${STATE_DIR}"
+  if [ ! -f "${SESSION_FILE}" ]; then
+    cat > "${SESSION_FILE}" <<EOF
+{
+  "session_started_at": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+  "tier_selection_invoked_at": "",
+  "triage_invoked_at": "",
+  "last_user_prompt_at": "",
+  "read_count_current_deliverable": 0
+}
+EOF
+  fi
+  [ -f "${WARN_COUNTS}" ] || echo '{}' > "${WARN_COUNTS}"
+}
+
+update_skill_timestamp() {
+  # HIGH-1 fix (QA findings 2026-05-17): if the field is missing from session.json
+  # (schema-incomplete file), sed does nothing silently. Detect-and-insert instead.
+  ensure_state_dir
+  local skill_field="$1"
+  local now=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  local tmp=$(mktemp)
+  if grep -q "\"${skill_field}\"" "${SESSION_FILE}" 2>/dev/null; then
+    # Field present: substitute
+    sed -E "s/\"${skill_field}\"[[:space:]]*:[[:space:]]*\"[^\"]*\"/\"${skill_field}\": \"${now}\"/" "${SESSION_FILE}" > "${tmp}"
+  else
+    # Field missing: insert before closing brace (same pattern as warn_increment + increment_read_count)
+    sed -E "s/\\}\$/,\"${skill_field}\": \"${now}\"}/" "${SESSION_FILE}" > "${tmp}"
+  fi
+  mv "${tmp}" "${SESSION_FILE}"
+}
+
+increment_read_count() {
+  ensure_state_dir
+  local cur
+  cur=$(grep -o '"read_count_current_deliverable"[[:space:]]*:[[:space:]]*[0-9]*' "${SESSION_FILE}" 2>/dev/null | sed 's/.*: *//' || echo "0")
+  local new=$((cur + 1))
+  local tmp=$(mktemp)
+  if grep -q '"read_count_current_deliverable"' "${SESSION_FILE}" 2>/dev/null; then
+    sed -E "s/\"read_count_current_deliverable\"[[:space:]]*:[[:space:]]*[0-9]+/\"read_count_current_deliverable\": ${new}/" "${SESSION_FILE}" > "${tmp}"
+  else
+    # Insert the field if missing
+    sed -E "s/\\}$/,\"read_count_current_deliverable\": ${new}}/" "${SESSION_FILE}" > "${tmp}"
+  fi
+  mv "${tmp}" "${SESSION_FILE}"
+  echo "${new}"
+}
+
+reset_read_count() {
+  ensure_state_dir
+  local tmp=$(mktemp)
+  if grep -q '"read_count_current_deliverable"' "${SESSION_FILE}" 2>/dev/null; then
+    sed -E "s/\"read_count_current_deliverable\"[[:space:]]*:[[:space:]]*[0-9]+/\"read_count_current_deliverable\": 0/" "${SESSION_FILE}" > "${tmp}"
+    mv "${tmp}" "${SESSION_FILE}"
+  fi
+}
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  printf '%s' "$s"
+}
+
+# decode_json_string — inverse of json_escape: decode a JSON string value's
+# escapes back to raw text. Zero-dependency (bash parameter substitution, per
+# CLAUDE.md "no jq"; mirrors the line-594 \" -> " unescape). Escaped backslashes
+# are protected with a sentinel first, so "\\n" decodes to a literal backslash+n,
+# NOT a newline. (F-V41 Defect 1: AGENT_PROMPT used to keep escaped \n, which
+# both broke line-oriented parsing and fed the buggy [^\n] regex below.)
+decode_json_string() {
+  local s="$1"
+  s="${s//\\\\/$'\002'}"   # protect escaped backslashes
+  s="${s//\\n/$'\n'}"      # \n  -> newline
+  s="${s//\\t/$'\t'}"      # \t  -> tab
+  s="${s//\\r/$'\r'}"      # \r  -> CR
+  s="${s//\\\"/\"}"        # \"  -> "
+  s="${s//\\\//\/}"        # \/  -> /
+  s="${s//$'\002'/\\}"     # restore protected backslashes (single)
+  printf '%s' "$s"
+}
+
+# parse_labeled_field <label> <text> — print the value of the first line shaped
+# "<label>: <value>" (value = rest of that line). Operates line-oriented on
+# DECODED text (real newlines). F-V41 Defect 1 fix: replaces
+# `grep -oE '<label>:[[:space:]]*[^\n]+'` whose ERE [^\n] meant "not backslash,
+# not n" and truncated every path at its first 'n' ("production..." -> "productio").
+parse_labeled_field() {
+  local label="$1"
+  printf '%s' "$2" | sed -n "s/^[[:space:]]*${label}:[[:space:]]*\(.*\)\$/\1/p" | head -1
+}
+
+# parse_scope_path_list <label> <decoded-text> — v2.9.0 (FRICTION-54 W3).
+# Parse "<label>:" as a bracketed path list "[a, b, c]" TERMINATING AT the
+# first "]" — never at end-of-line — so dispatch-prompt prose after the list
+# ("— write nothing else.") cannot leak into the parsed scope. The bracket may
+# open on the label's line or a following line, and the list may span lines
+# (newlines become commas). Two label anchors:
+#   pass 1 — line-anchored "<label>:" (parse_labeled_field semantics); value is
+#            the bracketed list if one opens, else the LEGACY single-line form
+#            with " — ..."/" -- ..." prose tails stripped;
+#   pass 2 — "<label>:" anywhere (the live CTO grammar writes
+#            "scope: code. scope_write:" mid-line) but ONLY when a bracket
+#            follows — the bracket is the machine grammar; prose mentions of
+#            the label without one are never parsed.
+parse_scope_path_list() {
+  local label="$1" text="$2"
+  local from trimmed body
+  from=$(printf '%s' "${text}" | awk -v lab="${label}" '
+    found { print; next }
+    $0 ~ "^[[:space:]]*" lab ":" { found=1; sub("^[[:space:]]*" lab ":[[:space:]]*", ""); print }
+  ')
+  if [ -n "${from}" ]; then
+    trimmed="${from#"${from%%[![:space:]]*}"}"
+    if [ "${trimmed:0:1}" = "[" ]; then
+      body="${trimmed#?}"
+      body="${body%%]*}"
+      # QA L3: squeeze comma runs — newline->comma conversion on a list that
+      # already ends its lines with commas would otherwise record ",,".
+      printf '%s' "${body}" | tr '\n' ',' | tr -s ',' | tr -d '"'
+    else
+      printf '%s' "${from}" | head -1 | sed -E 's/[[:space:]]+(—|--)[[:space:]].*$//' | tr -d '"'
+    fi
+    return 0
+  fi
+  # pass 2 — mid-line label, bracket-gated
+  local rest="${text}"
+  while :; do
+    case "${rest}" in
+      *"${label}:"*) ;;
+      *) break ;;
+    esac
+    rest="${rest#*"${label}:"}"
+    trimmed="${rest#"${rest%%[![:space:]]*}"}"
+    if [ "${trimmed:0:1}" = "[" ]; then
+      body="${trimmed#?}"
+      body="${body%%]*}"
+      printf '%s' "${body}" | tr '\n' ',' | tr -s ',' | tr -d '"'
+      return 0
+    fi
+  done
+  return 0
+}
+
+# resolve_dot_segments <slash-normalized path> — v2.9.0 QA M5: collapse "."
+# and ".." segments textually ("a/b/../c" -> "a/c") so traversal cannot
+# escape a scope-prefix compare. ".." clamps at a posix or drive root; a
+# RELATIVE path keeps leading ".." segments (unknown base — cannot resolve).
+resolve_dot_segments() {
+  local p="$1" prefix="" seg out=""
+  [ -z "${p}" ] && { printf ''; return 0; }
+  case "$p" in /*) prefix="/" ;; esac
+  local -a parts=() stack=()
+  local IFS='/'
+  read -r -a parts <<< "$p"
+  for seg in "${parts[@]}"; do
+    case "$seg" in
+      ''|'.') ;;
+      '..')
+        local n=${#stack[@]}
+        if [ "$n" -gt 0 ]; then
+          local top="${stack[n-1]}"
+          if [ "$top" = ".." ]; then
+            stack+=("..")            # stacked unresolvable ..
+          elif [[ "$top" == [A-Za-z]: ]]; then
+            :                        # drive root: clamp
+          else
+            unset "stack[n-1]"
+            stack=("${stack[@]-}")   # re-pack indexes
+          fi
+        elif [ -z "$prefix" ]; then
+          stack+=("..")              # relative path above its base
+        fi                            # posix root: clamp
+        ;;
+      *) stack+=("$seg") ;;
+    esac
+  done
+  out=$(IFS='/'; printf '%s' "${stack[*]-}")
+  printf '%s%s' "${prefix}" "${out}"
+}
+
+# canonicalize_path <path> — v2.9.0 (FRICTION-54 W1 / FRICTION-52): one
+# canonical representation for path comparison. Backslashes -> forward
+# slashes, doubled separators collapsed, relative paths resolved against
+# PROJECT_DIR, dot segments resolved (QA M5), drive-lettered paths case-
+# folded IN FULL (QA H1 — Windows filesystems are case-insensitive; POSIX
+# paths keep case-sensitivity), trailing slash stripped. Glob characters
+# pass through untouched (callers strip glob tails).
+canonicalize_path() {
+  local p="$1"
+  p="${p//\\//}"
+  while [[ "$p" == *"//"* ]]; do p="${p//\/\//\/}"; done
+  case "$p" in
+    [A-Za-z]:*|/*) ;;
+    *)
+      local root="${PROJECT_DIR//\\//}"
+      while [[ "$root" == *"//"* ]]; do root="${root//\/\//\/}"; done
+      root="${root%/}"
+      p="${root}/${p}"
+      ;;
+  esac
+  case "/$p/" in
+    */../*|*/./*) p=$(resolve_dot_segments "$p") ;;
+  esac
+  case "$p" in
+    [A-Za-z]:*) p=$(printf '%s' "$p" | tr '[:upper:]' '[:lower:]') ;;
+  esac
+  p="${p%/}"
+  [ -z "$p" ] && p="/"
+  printf '%s' "$p"
+}
+
+# path_matches_scope <file_path> <scope_entry> — exit 0 when the (normalized)
+# file path falls inside the declared scope entry. Fixes F-M365-6 (v2.7.0):
+# the old `grep -qF` fixed-string substring test failed on (a) glob scopes
+# ("src/app/**" is never a literal substring of a concrete path) and (b)
+# Windows doubled-slash normalization ("c://Users//..."). This helper:
+#   1. collapses "//"->"/" and "\"->"/" on both sides
+#   2. strips a trailing glob tail ("/**", "/*", "*") from the scope
+#   3. matches the remaining prefix at a path-segment boundary
+path_matches_scope() {
+  local file="$1" scope="$2"
+  file="${file//\\//}"; while [[ "$file" == *"//"* ]]; do file="${file//\/\//\/}"; done
+  scope="${scope//\\//}"; while [[ "$scope" == *"//"* ]]; do scope="${scope//\/\//\/}"; done
+  # v2.9.0 QA M5: dot segments resolved BEFORE the segment cases below —
+  # "scope/../../x" otherwise still contains the scope as a raw segment run
+  # and prefix-escapes the check. Guarded so dotfiles are untouched.
+  case "/$file/" in */../*|*/./*) file=$(resolve_dot_segments "$file") ;; esac
+  case "/$scope/" in */../*|*/./*) scope=$(resolve_dot_segments "$scope") ;; esac
+  # strip glob tail
+  scope="${scope%%\**}"        # cut at first '*'
+  scope="${scope%/}"           # drop trailing slash left behind by "dir/**"
+  [ -z "${scope}" ] && return 1
+  # segment-boundary match: file == scope, file under scope/, or scope appears
+  # as a full path segment run (covers project-root-relative scopes against
+  # absolute file paths).
+  case "${file}" in
+    "${scope}"|"${scope}"/*|*/"${scope}"|*/"${scope}"/*) return 0 ;;
+  esac
+  # v2.9.0 (FRICTION-54 W1): canonical-absolute comparison — resolve BOTH
+  # sides against the project dir (absolute stays absolute, repo-relative
+  # roots at PROJECT_DIR), then compare at a segment boundary. Catches the
+  # live Windows default shape: absolute doubled-separator tool target vs
+  # repo-relative declared scope. The segment cases above are kept as-is
+  # (F-M365-6 precedent) for foreign-root suffix matches.
+  local canon_file canon_scope
+  canon_file=$(canonicalize_path "${file}")
+  canon_scope=$(canonicalize_path "${scope}")
+  case "${canon_file}" in
+    "${canon_scope}"|"${canon_scope}"/*) return 0 ;;
+  esac
+  return 1
+}
+
+# compute_in_flight_writes <active_agents_file> <window_start_epoch> [type_filter]
+# Print the scope_write of every agent start that is still OPEN — i.e. a start
+# WITHOUT a matching stop (FIFO per agent type) AND within the time window.
+# F-V41 Defect 2 fix: the prior awk counted only "event":"start" and never
+# subtracted stops, so a completed agent stayed "in-flight" for 30 minutes and
+# false-positive-blocked the next legitimate handover. Stop events carry
+# agent_type (subagent-stop hook); starts carry subagent_type — correlate on that.
+compute_in_flight_writes() {
+  local file="$1" window_start="$2" type_filter="${3:-}"
+  [ -f "${file}" ] || return 0
+  awk -v window_start="${window_start}" -v want="${type_filter}" '
+    function sval(line, key,   s) {
+      if (match(line, "\"" key "\":\"[^\"]*\"")) {
+        s = substr(line, RSTART, RLENGTH); sub("\"" key "\":\"", "", s); sub("\"$", "", s); return s
+      } return ""
+    }
+    function nval(line, key,   s) {
+      if (match(line, "\"" key "\":[0-9]+")) { s = substr(line, RSTART, RLENGTH); sub(".*:", "", s); return s + 0 } return 0
+    }
+    /"event":"start"/ {
+      t = sval($0, "subagent_type"); n = ++oc[t];
+      sw[t SUBSEP n] = sval($0, "scope_write"); ep[t SUBSEP n] = nval($0, "started_at_epoch"); next
+    }
+    /"event":"stop"/ {
+      t = sval($0, "agent_type"); if (t == "") t = sval($0, "subagent_type"); closed[t]++; next
+    }
+    END {
+      for (k in sw) {
+        split(k, a, SUBSEP); t = a[1]; idx = a[2] + 0;
+        if (idx <= closed[t] + 0) continue;                       # closed by a stop (FIFO)
+        if (want != "" && t != want) continue;                    # optional type filter
+        if (ep[k] + 0 >= window_start && length(sw[k]) > 0) print sw[k];
+      }
+    }
+  ' "${file}" 2>/dev/null || true
+}
+
+log_decision() {
+  ensure_state_dir
+  local decision="$1"
+  local gate_id="$2"
+  local reason
+  reason="$(json_escape "${3:-}")"
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  printf '{"timestamp":"%s","decision":"%s","gate":"%s","reason":"%s","tool":"%s"}\n' \
+    "$ts" "$decision" "$gate_id" "$reason" "${TOOL_NAME:-}" >> "${DECISION_LOG}"
+}
+
+log_bypass() {
+  ensure_state_dir
+  local rule_id="$1"
+  local reason="${2:-}"
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  printf '{"timestamp":"%s","rule":"%s","reason":"%s"}\n' "$ts" "$rule_id" "$(json_escape "${reason}")" >> "${BYPASS_LOG}"
+  log_decision "bypass" "${rule_id}" "${reason}"
+}
+
+log_invocation() {
+  ensure_state_dir
+  local event_type="$1"
+  local name="$2"
+  local ts
+  ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+  printf '{"timestamp":"%s","event":"%s","name":"%s"}\n' "$ts" "$event_type" "$name" >> "${STATE_DIR}/trigger-audit.jsonl"
+}
+
+allow() {
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}\n'
+  exit 0
+}
+
+deny() {
+  local reason
+  reason="$(json_escape "$1")"
+  local gate_id="${2:-unknown}"
+  log_decision "deny" "${gate_id}" "$1"
+  printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s"}}\n' "$reason"
+  exit 0
+}
+
+# Increment warn count for a gate; print new count
+warn_increment() {
+  ensure_state_dir
+  local gate_id="$1"
+  local current
+  current=$(grep -o "\"${gate_id}\"[[:space:]]*:[[:space:]]*[0-9]*" "${WARN_COUNTS}" 2>/dev/null | sed 's/.*: *//' || echo "0")
+  local new=$((current + 1))
+  if grep -q "\"${gate_id}\"" "${WARN_COUNTS}" 2>/dev/null; then
+    local tmp=$(mktemp)
+    sed -E "s/\"${gate_id}\"[[:space:]]*:[[:space:]]*[0-9]+/\"${gate_id}\": ${new}/" "${WARN_COUNTS}" > "${tmp}"
+    mv "${tmp}" "${WARN_COUNTS}"
+  else
+    # Insert. Handle "{}" empty case + "{...}" non-empty case
+    if [ "$(cat "${WARN_COUNTS}")" = "{}" ]; then
+      echo "{\"${gate_id}\": ${new}}" > "${WARN_COUNTS}"
+    else
+      local tmp=$(mktemp)
+      sed -E "s/\\}$/,\"${gate_id}\": ${new}}/" "${WARN_COUNTS}" > "${tmp}"
+      mv "${tmp}" "${WARN_COUNTS}"
+    fi
+  fi
+  echo "${new}"
+}
+
+# warn_handle gate_id enforcement_mode max_per_session message
+# - block → deny (or bypass)
+# - warn → increment count; if exceeds max, escalate to block
+# - audit → log only
+warn_handle() {
+  local gate_id="$1"
+  local mode="$2"
+  local max="$3"
+  local message="$4"
+
+  if [ "${PF_BYPASS:-}" = "${gate_id}" ]; then
+    log_bypass "${gate_id}" "explicit bypass"
+    return 0
+  fi
+
+  case "${mode}" in
+    block)
+      deny "${message}" "${gate_id}"
+      ;;
+    warn)
+      local count
+      count=$(warn_increment "${gate_id}")
+      if [ -n "${max}" ] && [ "${max}" != "null" ] && [ "${count}" -gt "${max}" ]; then
+        deny "${message} [Escalated to block: ${count} warns this session exceeds max_per_session=${max}.]" "${gate_id}"
+      fi
+      log_decision "warn" "${gate_id}" "${message} (count: ${count}/${max:-∞})"
+      ;;
+    audit)
+      log_decision "audit" "${gate_id}" "${message}"
+      ;;
+  esac
+  return 0
+}
+
+# check_active_gates_for_agent_dispatch
+# Called when TOOL_NAME == Agent or Task.
+# Enforces worktree-preflight + builder-execute-verb-scope IFF listed in active-gates.yaml.
+check_active_gates_for_agent_dispatch() {
+  [ ! -f "${ACTIVE_GATES}" ] && return 0
+  [ "${SUBAGENT_TYPE}" != "production-framework:builder" ] && return 0
+
+  # worktree-preflight
+  if grep -q "id: worktree-preflight" "${ACTIVE_GATES}" 2>/dev/null; then
+    if [ "${PF_BYPASS:-}" != "worktree-preflight" ]; then
+      local git_dirty=""
+      git_dirty=$(cd "${PROJECT_DIR}" && git status --porcelain 2>/dev/null | head -1 || echo "")
+      local has_pinned_sha=0
+      if printf '%s' "${AGENT_PROMPT}" | grep -qE '(BASE_SHA|pinned SHA|HEAD=[a-f0-9]{7,}|git rev-parse HEAD)'; then
+        has_pinned_sha=1
+      fi
+      if [ -n "${git_dirty}" ] || [ "${has_pinned_sha}" -eq 0 ]; then
+        deny "worktree-preflight (FEEDBACK WORKTREE consolidates F-V10/11/21/25/27): Builder worktree dispatch needs (a) clean git status AND (b) BASE_SHA / pinned-SHA in dispatch prompt. Currently git status: ${git_dirty:+dirty}${git_dirty:-clean}; pinned SHA detected: ${has_pinned_sha}. Commit design artifacts first; pass BASE_SHA via 'git rev-parse HEAD'. Bypass: PF_BYPASS=worktree-preflight." "worktree-preflight"
+      fi
+      # F-6 (2026-05-17) — 4th sub-pattern: HEAD-parity check. Builder auto-worktree
+      # spawns from session-START parent-branch state, NOT current HEAD. If user did
+      # `git checkout` to another branch and committed mid-session, the spawn base
+      # is stale. Compare session-start SHA (captured by session-start hook) against
+      # current main-session HEAD; deny if they diverge.
+      local session_start_sha=""
+      if [ -f "${STATE_DIR}/session-start.json" ]; then
+        session_start_sha=$(grep -o '"sha"[[:space:]]*:[[:space:]]*"[^"]*"' "${STATE_DIR}/session-start.json" 2>/dev/null | sed 's/.*: *"\(.*\)"/\1/' || echo "")
+      fi
+      local current_head_sha=""
+      current_head_sha=$(cd "${PROJECT_DIR}" && git rev-parse HEAD 2>/dev/null || echo "")
+      if [ -n "${session_start_sha}" ] && [ -n "${current_head_sha}" ] && [ "${session_start_sha}" != "${current_head_sha}" ]; then
+        deny "worktree-preflight (F-6, 2026-05-17, 4th sub-pattern): main-session HEAD has diverged from session-start state. session-start SHA: ${session_start_sha:0:7}; current HEAD: ${current_head_sha:0:7}. Builder auto-worktree spawns from session-START parent-branch state, NOT current HEAD — a stale-base dispatch would silently use the wrong tree. Options: (a) re-dispatch via 'general-purpose' agent type (no isolation hardcoding) + document the Builder-discipline trade-off in commit body, or (b) restart the Claude Code session so session-start SHA matches current HEAD, or (c) PF_BYPASS=worktree-preflight if intentional." "worktree-preflight"
+      fi
+    else
+      log_bypass "worktree-preflight" "explicit bypass"
+    fi
+  fi
+
+  # builder-execute-verb-scope
+  if grep -q "id: builder-execute-verb-scope" "${ACTIVE_GATES}" 2>/dev/null; then
+    if [ "${PF_BYPASS:-}" != "builder-execute-verb-scope" ]; then
+      if ! printf '%s' "${AGENT_PROMPT}" | grep -qE '^EXECUTE|\\nEXECUTE'; then
+        deny "builder-execute-verb-scope (F-V7, ~83% Sonnet recurrence): Builder dispatch must open with the EXECUTE verb (uppercase). Ambiguous 'execute the plan' produces empty-diff silent failures. Bypass: PF_BYPASS=builder-execute-verb-scope." "builder-execute-verb-scope"
+      fi
+      if ! printf '%s' "${AGENT_PROMPT}" | grep -qE 'scope:[[:space:]]*(code|verdict|analysis|docs)'; then
+        deny "builder-execute-verb-scope (F-V7): Builder dispatch must declare 'scope: (code|verdict|analysis|docs)'. Bypass: PF_BYPASS=builder-execute-verb-scope." "builder-execute-verb-scope"
+      fi
+    else
+      log_bypass "builder-execute-verb-scope" "explicit bypass"
+    fi
+  fi
+}
+
+# check_file_scope_intersection
+# F-4 (2026-05-17, v2.5.0 PR-9) — File-scope intersection check for Agent dispatch.
+#
+# When the new dispatch's scope_read intersects an in-flight agent's scope_write,
+# the new dispatch reads stale or partial state. Block until producer completes.
+#
+# Parsing: looks for "scope_write: <paths>" and "scope_read: <paths>" lines in the
+# agent prompt. Paths may be comma-separated or single. Missing declarations →
+# advisory log + allow (graceful degradation; pre-v2.5.0 agent prompts don't
+# declare scope, so absence is the common case until agents are updated).
+#
+# In-flight detection: looks at .framework-state/active-agents.jsonl events from
+# the last 30 minutes (configurable). Start events without a matching stop event
+# from subagent-stop hook are considered in-flight. Time-window heuristic — not
+# perfect correlation, accepts some false-positive blocking in exchange for
+# zero-dependency implementation. v2.5.1 follow-up may refine with explicit
+# agent_id correlation.
+check_file_scope_intersection() {
+  [ ! -f "${ACTIVE_AGENTS:-${STATE_DIR}/active-agents.jsonl}" ] && return 0
+  [ "${PF_BYPASS:-}" = "file-scope-intersection" ] && { log_bypass "file-scope-intersection" "explicit bypass"; return 0; }
+
+  local active_agents_file="${STATE_DIR}/active-agents.jsonl"
+  # v2.9.0 (FRICTION-54 W3): same bracket-aware parser as record_agent_start.
+  local new_scope_read
+  new_scope_read=$(parse_scope_path_list scope_read "${AGENT_PROMPT}" || echo "")
+  local new_scope_write
+  new_scope_write=$(parse_scope_path_list scope_write "${AGENT_PROMPT}" || echo "")
+
+  # Graceful degradation: if no scope declarations in this dispatch, skip the check.
+  # Pre-v2.5.0 agent prompts don't declare scope; we allow them through. v2.5.1+
+  # follow-up PRs will add scope declarations to all 12 agent prompts, at which
+  # point this graceful-degradation branch becomes the exception rather than the
+  # default. For now: log the absence for observability.
+  if [ -z "${new_scope_read}" ] && [ -z "${new_scope_write}" ]; then
+    printf '{"timestamp":"%s","event":"file_scope_intersection_skipped","subagent_type":"%s","reason":"no_scope_declarations"}\n' \
+      "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "${SUBAGENT_TYPE:-unknown}" >> "${STATE_DIR}/trigger-audit.jsonl" 2>/dev/null || true
+    return 0
+  fi
+
+  # Check intersection with in-flight agents' scope_write.
+  # In-flight window: last 30 minutes.
+  local now_epoch
+  now_epoch=$(date +%s)
+  local window_start_epoch=$((now_epoch - 1800))
+
+  # Build a list of in-flight scope_write paths (one per line).
+  # F-V41 Defect 2: starts MINUS stops (FIFO per type) so completed producers
+  # drop out — the read-side check now allows a consumer once the producer stops.
+  local in_flight_writes
+  in_flight_writes=$(compute_in_flight_writes "${active_agents_file}" "${window_start_epoch}")
+
+  if [ -z "${in_flight_writes}" ]; then
+    return 0    # nothing in flight; no intersection possible
+  fi
+
+  # Check whether any in-flight scope_write path intersects the new scope_read.
+  # v2.7.0: segment-boundary comparison via path_matches_scope in BOTH
+  # directions (a read of "docs/research/" intersects a write of
+  # "docs/research/x.md" and vice versa) — replaces the loose substring test.
+  local conflict_path=""
+  while IFS= read -r write_path; do
+    [ -z "${write_path}" ] && continue
+    local trimmed
+    trimmed=$(printf '%s' "${write_path}" | sed 's/^[[:space:]]*//' | sed 's/[[:space:]]*$//' | tr ',' '\n')
+    while IFS= read -r single_path; do
+      single_path=$(printf '%s' "${single_path}" | sed 's/^[[:space:]]*//' | sed 's/[[:space:]]*$//')
+      [ -z "${single_path}" ] && continue
+      local read_entry
+      while IFS= read -r read_entry; do
+        read_entry=$(printf '%s' "${read_entry}" | sed 's/^[[:space:]]*//' | sed 's/[[:space:]]*$//')
+        [ -z "${read_entry}" ] && continue
+        if path_matches_scope "${read_entry}" "${single_path}" || path_matches_scope "${single_path}" "${read_entry}"; then
+          conflict_path="${single_path}"
+          break 3
+        fi
+      done <<< "$(printf '%s' "${new_scope_read}" | tr ',' '\n')"
+    done <<< "${trimmed}"
+  done <<< "${in_flight_writes}"
+
+  if [ -n "${conflict_path}" ]; then
+    deny "file-scope-intersection (F-4, 2026-05-17, v2.5.0 PR-9): an in-flight sub-agent has declared scope_write on '${conflict_path}', and the new dispatch's scope_read intersects that path. Reading mid-edit produces stale or partial state — wait for the producer to complete before dispatching the consumer. Per cycle-selection skill Pattern A 'File-scope intersection rule.' Bypass: PF_BYPASS=file-scope-intersection if the producer-vs-consumer ordering is intentional (e.g., concurrent read-only audit on a doc that may be mid-revision)." "file-scope-intersection"
+  fi
+}
+
+# record_agent_start
+# F-4 (2026-05-17, v2.5.0 PR-9) — Record this Agent dispatch's scope declarations
+# in .framework-state/active-agents.jsonl so future intersection checks see it
+# as in-flight. Paired with hooks/subagent-stop which records the "stop" event
+# (PR-10 of v2.5.0).
+record_agent_start() {
+  local active_agents_file="${STATE_DIR}/active-agents.jsonl"
+  mkdir -p "${STATE_DIR}" 2>/dev/null || true
+  [ -f "${active_agents_file}" ] || touch "${active_agents_file}"
+
+  local now_epoch now_iso
+  now_epoch=$(date +%s)
+  now_iso=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+  # v2.9.0 (FRICTION-54 W3): bracket-aware parser — a bracketed list terminates
+  # at "]", never end-of-line, so dispatch-prompt prose ("— write nothing
+  # else.") cannot leak into the recorded scope strings.
+  local scope_write_str scope_read_str
+  scope_write_str=$(parse_scope_path_list scope_write "${AGENT_PROMPT}" || echo "")
+  scope_read_str=$(parse_scope_path_list scope_read "${AGENT_PROMPT}" || echo "")
+
+  printf '{"started_at":"%s","started_at_epoch":%d,"subagent_type":"%s","scope_write":"%s","scope_read":"%s","event":"start"}\n' \
+    "${now_iso}" "${now_epoch}" "${SUBAGENT_TYPE:-unknown}" "${scope_write_str}" "${scope_read_str}" >> "${active_agents_file}"
+}
+
+# check_active_gates_for_file_write
+# Called for Edit/Write after the legacy tier-selection gate passes.
+# Enforces find-similar-implementations IFF listed.
+check_active_gates_for_file_write() {
+  [ ! -f "${ACTIVE_GATES}" ] && return 0
+
+  # find-similar-implementations
+  if grep -q "id: find-similar-implementations" "${ACTIVE_GATES}" 2>/dev/null; then
+    if [ "${TOOL_NAME}" = "Write" ]; then
+      case "${FILE_PATH_NORM}" in
+        */src/lib/*|*/src/components/*|*/src/hooks/*|*/src/utils/*|*/src/primitives/*)
+          # New file: target file doesn't exist yet
+          if [ ! -f "${FILE_PATH}" ]; then
+            # Look up the configured mode (default warn / max=3)
+            local mode max
+            mode=$(awk -v gid="find-similar-implementations" '
+              $0 ~ "id: " gid {found=1}
+              found && /enforcement_mode:/ { gsub(/.*enforcement_mode:[[:space:]]*/, ""); print; exit }
+            ' "${ACTIVE_GATES}" | tr -d '"')
+            max=$(awk -v gid="find-similar-implementations" '
+              $0 ~ "id: " gid {found=1}
+              found && /max_per_session:/ { gsub(/.*max_per_session:[[:space:]]*/, ""); print; exit }
+            ' "${ACTIVE_GATES}" | tr -d '"')
+            mode="${mode:-warn}"
+            max="${max:-3}"
+            warn_handle "find-similar-implementations" "${mode}" "${max}" \
+              "find-similar-implementations (audit Item 39): new primitive at ${FILE_PATH_NORM}. Invoke production-framework:find-similar-implementations first — produces 5-line REUSE/ADAPT/NEW candidate table. Bypass: PF_BYPASS=find-similar-implementations."
+          fi
+          ;;
+      esac
+    fi
+  fi
+}
+
+# =============================================================================
+# v2.6.0 helper functions (graceful degradation: no-op if file absent)
+# =============================================================================
+if [ -f "${SCRIPT_DIR}/v2-6-helpers.sh" ]; then
+  # shellcheck source=./v2-6-helpers.sh
+  . "${SCRIPT_DIR}/v2-6-helpers.sh"
+fi
+
+# =============================================================================
+# Project-level kill switch
+# =============================================================================
+if [ -f "${KILL_SWITCH}" ]; then
+  log_bypass "PF_GATES_DISABLED" "project-level kill switch active"
+  allow
+fi
+
+# Per-project v2.6.0 kill switch (rollback path)
+if [ -f "${STATE_DIR}/v2-6-disabled" ]; then
+  log_bypass "v2-6-disabled" "project-level v2.6.0 kill switch active"
+  # Still allow legacy gates to fire — just bypass the new ones
+  # by making the helper functions no-ops if not already loaded.
+  record_expected_outputs() { :; }
+  check_write_scope() { :; }
+  check_mig_precondition_disclosure() { :; }
+fi
+
+# =============================================================================
+# Session-wide bypass
+# =============================================================================
+if [ -n "${PF_BYPASS_ALL:-}" ] && [ "${PF_BYPASS_ALL}" = "1" ]; then
+  if [ -z "${PF_BYPASS_REASON:-}" ]; then
+    deny "PF_BYPASS_ALL=1 set without PF_BYPASS_REASON. Set both or use per-rule PF_BYPASS=<rule-id>." "PF_BYPASS_ALL"
+  fi
+  log_bypass "ALL" "${PF_BYPASS_REASON}"
+  allow
+fi
+
+# =============================================================================
+# Parse tool call from stdin JSON
+# =============================================================================
+TOOL_NAME=$(printf '%s' "$INPUT" | grep -o '"tool_name"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"tool_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+COMMAND=$(printf '%s' "$INPUT" | grep -o '"command"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"command"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+FILE_PATH=$(printf '%s' "$INPUT" | grep -o '"file_path"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"file_path"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+SKILL_NAME=$(printf '%s' "$INPUT" | grep -o '"skill"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"skill"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+SUBAGENT_TYPE=$(printf '%s' "$INPUT" | grep -o '"subagent_type"[[:space:]]*:[[:space:]]*"[^"]*"' | sed 's/.*"subagent_type"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+# F-V41 Defect 1: greedy capture (handles internal escaped quotes, like the
+# line-589 new_string parse) then decode escapes so scope_* / output_files lines
+# become real lines for parse_labeled_field. The old `[^"]*` truncated at the
+# first internal quote and kept escaped \n.
+AGENT_PROMPT_RAW=$(printf '%s' "$INPUT" | sed -n 's/.*"prompt"[[:space:]]*:[[:space:]]*"\(.*\)"[,}].*/\1/p' | head -1)
+AGENT_PROMPT=$(decode_json_string "${AGENT_PROMPT_RAW}")
+
+FILE_PATH_NORM="${FILE_PATH//\\//}"
+
+# =============================================================================
+# Skill / Agent invocation logging + timestamp updates
+# =============================================================================
+if [ "${TOOL_NAME}" = "Skill" ]; then
+  log_invocation "skill" "${SKILL_NAME}"
+  case "${SKILL_NAME}" in
+    *tier-selection*) update_skill_timestamp "tier_selection_invoked_at" ;;
+    *triage*) update_skill_timestamp "triage_invoked_at" ;;
+  esac
+  allow
+fi
+
+if [ "${TOOL_NAME}" = "Agent" ] || [ "${TOOL_NAME}" = "Task" ]; then
+  log_invocation "agent" "${SUBAGENT_TYPE}"
+  reset_read_count
+  check_active_gates_for_agent_dispatch
+  check_file_scope_intersection   # F-4 (2026-05-17, v2.5.0 PR-9) — see function definition below
+  record_agent_start              # F-4 (2026-05-17, v2.5.0 PR-9) — track this dispatch for future intersection checks
+  # v2.6.0 §1.1 — record declared output_files: list for SubagentStop verification
+  if declare -F record_expected_outputs >/dev/null 2>&1; then
+    record_expected_outputs
+  fi
+  allow
+fi
+
+# =============================================================================
+# Read tool — universal floor heavy-read-dispatch
+# MED-2 fix: framework-state + .claude-plugin reads must be auto-allowed BEFORE
+# increment_read_count, or they pollute the deliverable-read counter.
+# =============================================================================
+if [ "${TOOL_NAME}" = "Read" ]; then
+  # v2.9.0 (FRICTION-53; catalog U-05 "AND main_session (not sub-agent)"):
+  # a sub-agent's Read never touches the main-session deliverable counter.
+  # Identity is parsed ONLY from the hook envelope — the portion of INPUT
+  # before "tool_input" (FRICTION-45 anchor). The gate's remedy is "dispatch a
+  # researcher"; the prescribed remedy must never be denied by the prescribing
+  # gate, and with N concurrent readers a shared counter converts one
+  # throttled actor into N throttled actors sharing one budget.
+  READ_ENVELOPE="${INPUT%%\"tool_input\"*}"
+  if printf '%s' "${READ_ENVELOPE}" | grep -q '"agent_type"[[:space:]]*:[[:space:]]*"[^"]*"'; then
+    allow
+  fi
+  # Framework-workflow reads do not count against the deliverable budget
+  case "${FILE_PATH_NORM}" in
+    */.framework-state/*|*/.claude-plugin/*) allow ;;
+  esac
+  # v2.9.0 (FRICTION-52): the deliverable is built FROM the project tree —
+  # out-of-tree reads (harness memory, user-level skill assets under
+  # ~/.claude) are session infrastructure and never increment the counter.
+  CANON_READ_PATH=$(canonicalize_path "${FILE_PATH_NORM}")
+  CANON_PROJECT_ROOT=$(canonicalize_path "${PROJECT_DIR}")
+  case "${CANON_READ_PATH}" in
+    "${CANON_PROJECT_ROOT}"|"${CANON_PROJECT_ROOT}"/*) : ;;
+    *) allow ;;
+  esac
+  current_reads=$(increment_read_count)
+  if [ "${current_reads}" -ge 4 ]; then
+    if [ "${PF_BYPASS:-}" = "heavy-read-dispatch" ]; then
+      log_bypass "heavy-read-dispatch" "explicit bypass"
+      allow
+    fi
+    deny "heavy-read-dispatch (universal floor): main session has read >=4 files for one deliverable. Dispatch a production-framework:researcher sub-agent. This is the v1→v2 fork rationale; ignoring it returns the framework to v1's CTO-does-everything-in-main-context failure mode. Bypass: PF_BYPASS=heavy-read-dispatch." "heavy-read-dispatch"
+  fi
+  allow
+fi
+
+# =============================================================================
+# Read session state
+# =============================================================================
+TIER_SELECTION_TS=""
+LAST_USER_PROMPT_TS=""
+LAST_PROMPT_TASK_SHAPE="true"   # conservative default when field absent (pre-v2.7 session files)
+if [ -f "${SESSION_FILE}" ]; then
+  TIER_SELECTION_TS=$(grep -o '"tier_selection_invoked_at"[[:space:]]*:[[:space:]]*"[^"]*"' "${SESSION_FILE}" 2>/dev/null | sed 's/.*"tier_selection_invoked_at"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+  LAST_USER_PROMPT_TS=$(grep -o '"last_user_prompt_at"[[:space:]]*:[[:space:]]*"[^"]*"' "${SESSION_FILE}" 2>/dev/null | sed 's/.*"last_user_prompt_at"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "")
+  if grep -q '"last_prompt_task_shape"' "${SESSION_FILE}" 2>/dev/null; then
+    LAST_PROMPT_TASK_SHAPE=$(grep -o '"last_prompt_task_shape"[[:space:]]*:[[:space:]]*"[^"]*"' "${SESSION_FILE}" 2>/dev/null | sed 's/.*"last_prompt_task_shape"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || echo "true")
+  fi
+fi
+
+# =============================================================================
+# Legacy gate 2 — Destructive-ops + Legacy gate 5 — Dep-add (Bash only)
+# =============================================================================
+if [ "${TOOL_NAME}" = "Bash" ]; then
+  if printf '%s' "${COMMAND}" | grep -qE 'rm[[:space:]]+-rf|reset[[:space:]]+--hard|push[[:space:]]+(--force|-f)|DROP[[:space:]]+(TABLE|DATABASE|SCHEMA)|TRUNCATE[[:space:]]+TABLE|--no-verify'; then
+    if [ "${PF_BYPASS:-}" = "destructive" ]; then
+      log_bypass "destructive" "explicit bypass for: ${COMMAND}"
+      allow
+    fi
+    deny "Destructive operation detected. Set PF_BYPASS=destructive + PF_BYPASS_REASON to proceed. Pattern matched: rm -rf | reset --hard | push --force | DROP TABLE | TRUNCATE | --no-verify." "destructive-ops"
+  fi
+  if printf '%s' "${COMMAND}" | grep -qE '(npm|pnpm|yarn|bun)[[:space:]]+(add|install)[[:space:]]+\S'; then
+    if [ "${PF_BYPASS:-}" = "dep-add" ]; then
+      log_bypass "dep-add" "explicit bypass"
+      allow
+    fi
+    deny "Dependency install detected. Document the Tool Selection Chain (eliminate / reuse / one-primitive / build-new) in your prior message, OR set PF_BYPASS=dep-add." "dep-add"
+  fi
+fi
+
+# =============================================================================
+# Sub-agent tier-selection inheritance (F-V20)
+# =============================================================================
+if [ -n "${SUBAGENT_TYPE:-}" ] && [ -n "${TIER_SELECTION_TS}" ] && [ -n "${LAST_USER_PROMPT_TS}" ]; then
+  if [[ "${TIER_SELECTION_TS}" > "${LAST_USER_PROMPT_TS}" ]] || [[ "${TIER_SELECTION_TS}" == "${LAST_USER_PROMPT_TS}" ]]; then
+    log_invocation "subagent_inherit" "${SUBAGENT_TYPE}"
+    allow
+  fi
+fi
+
+# =============================================================================
+# MCP tool invocation logging + Gate A on MCP apply_migration (v2.7.0 — the
+# mcp__* matcher now actually routes these calls here; FRICTION-40)
+# =============================================================================
+if [[ "${TOOL_NAME}" == mcp__* ]]; then
+  log_invocation "mcp_tool_call" "${TOOL_NAME}"
+  if [[ "${TOOL_NAME}" == mcp__*apply_migration* ]] && declare -F check_mig_precondition_disclosure >/dev/null 2>&1; then
+    check_mig_precondition_disclosure
+  fi
+  allow
+fi
+
+# =============================================================================
+# v2.6.0 §1.2 — write-side scope_write enforcement (universal floor)
+# v2.6.0 §2 Gate A — mig-precondition-disclosure (stack-conditional)
+# Both fire BEFORE universal floor / docs auto-allow so sub-agent scope
+# violations + mig precondition gaps are caught regardless of file location.
+# =============================================================================
+if [ "${TOOL_NAME}" = "Edit" ] || [ "${TOOL_NAME}" = "Write" ]; then
+  if declare -F check_write_scope >/dev/null 2>&1; then
+    check_write_scope
+  fi
+  if declare -F check_mig_precondition_disclosure >/dev/null 2>&1; then
+    check_mig_precondition_disclosure
+  fi
+fi
+
+if [ "${TOOL_NAME}" = "Bash" ]; then
+  if declare -F check_mig_precondition_disclosure >/dev/null 2>&1; then
+    check_mig_precondition_disclosure
+  fi
+fi
+
+# =============================================================================
+# Universal floor — Edit/Write checks (no-pii-in-logs, data-loss-disclosure)
+# =============================================================================
+if [ "${TOOL_NAME}" = "Edit" ] || [ "${TOOL_NAME}" = "Write" ]; then
+  # Extract NEW_CONTENT — use greedy match to capture content that may contain
+  # escaped quotes (\"). sed -n with greedy .* up to last "} or "," terminator.
+  # Then unescape \" → " for predicate matching.
+  NEW_CONTENT=$(printf '%s' "$INPUT" | sed -n 's/.*"new_string"[[:space:]]*:[[:space:]]*"\(.*\)"[,}].*/\1/p' | head -1)
+  if [ -z "${NEW_CONTENT}" ]; then
+    NEW_CONTENT=$(printf '%s' "$INPUT" | sed -n 's/.*"content"[[:space:]]*:[[:space:]]*"\(.*\)"[,}].*/\1/p' | head -1)
+  fi
+  # Unescape JSON \" → " so PII patterns inside string literals match
+  NEW_CONTENT="${NEW_CONTENT//\\\"/\"}"
+
+  # no-pii-in-logs (code files only) — log emission + PII keyword on same line
+  # Dropped the trailing strict predicate so console.log(password) matches too.
+  case "${FILE_PATH_NORM}" in
+    *.ts|*.tsx|*.py|*.go|*.rs|*.java|*.rb|*.js|*.jsx)
+      if printf '%s' "${NEW_CONTENT}" | grep -qE '(console\.log|logger\.|print\(|log\.(info|warn|error|debug|fatal)|fmt\.Print|System\.out).*(password|ssn|credit_card|session_token|jwt|api_key|secret_key|access_token|raw_email|raw_phone)'; then
+        if [ "${PF_BYPASS:-}" = "no-pii-in-logs" ]; then
+          log_bypass "no-pii-in-logs" "explicit bypass"
+        else
+          deny "no-pii-in-logs (universal floor): log emission appears to include credentials/PII (password, ssn, credit_card, session_token, jwt, api_key, secret, access_token, raw_email, raw_phone). Per ASVS V7.1.1, NIST AU-11, SOC 2 CC6.7. Use correlation IDs + redaction; reference fields by id not value. Bypass: PF_BYPASS=no-pii-in-logs." "no-pii-in-logs"
+        fi
+      fi
+      ;;
+  esac
+
+  # data-loss-disclosure (migration files only)
+  case "${FILE_PATH_NORM}" in
+    */migrations/*)
+      if printf '%s' "${NEW_CONTENT}" | grep -qiE '(DROP COLUMN|DROP TABLE|ALTER COLUMN.*TYPE|DELETE FROM)'; then
+        if ! printf '%s' "${NEW_CONTENT}" | grep -q 'DATA-LOSS'; then
+          if [ "${PF_BYPASS:-}" = "data-loss-disclosure" ]; then
+            log_bypass "data-loss-disclosure" "explicit bypass"
+          else
+            deny "data-loss-disclosure (universal floor): irreversible migration without DATA-LOSS marker. Add a comment: -- DATA-LOSS: <columns/rows lost on rollback>; <recovery path>. Bypass: PF_BYPASS=data-loss-disclosure." "data-loss-disclosure"
+          fi
+        fi
+      fi
+      ;;
+  esac
+fi
+
+# =============================================================================
+# Legacy gate 1 — tier-selection on Edit/Write/Bash (task-shape)
+# v2.7.0 redesign (FEEDBACK §4.1 + §14.3 + F-M365-2 + NORTH STAR):
+#   - Arms ONLY when the last HUMAN prompt was task-shaped (classified by
+#     user-prompt-submit). Questions, continuations, and notifications never
+#     arm it — the ~10x-refire friction class is closed at the source.
+#   - Read-only Bash exemption list broadened + end-of-string tolerated.
+#   - Inline `PF_BYPASS=tier-selection` is honored in assignment position at
+#     the start of the Bash command only (v2.9.1; the env-prefix path never
+#     reached the hook's environment, and a substring match anywhere fired on
+#     text that merely mentioned the grammar).
+#   - The deny message is question-shaped: it says WHAT to answer, not just no.
+# =============================================================================
+if [ "${TOOL_NAME}" = "Edit" ] || [ "${TOOL_NAME}" = "Write" ] || [ "${TOOL_NAME}" = "Bash" ]; then
+  # v2.9.0 (FRICTION-55 T2): the tier arm binds to the MAIN session only. A
+  # sub-agent tool event (envelope-anchored agent identity per FRICTION-45 —
+  # parsed ONLY from the portion of INPUT before "tool_input") inherits its
+  # dispatch-time classification and never evaluates against the session-
+  # global arm: the gate's remedy (invoke tier-selection) is main-session-
+  # only and structurally unsatisfiable from a sub-agent. Sub-agent writes
+  # remain bound by U-11 (check_write_scope ran above); sub-agent Bash
+  # remains bound by destructive-ops/dep-add (ran above).
+  TIER_ENVELOPE="${INPUT%%\"tool_input\"*}"
+  if printf '%s' "${TIER_ENVELOPE}" | grep -q '"agent_type"[[:space:]]*:[[:space:]]*"[^"]*"'; then
+    check_active_gates_for_file_write
+    allow
+  fi
+  # Read-only Bash commands skip the gate (broadened v2.7.0; ($|[[:space:]])
+  # so bare commands like `ls` or `git remote -v` match too)
+  if [ "${TOOL_NAME}" = "Bash" ]; then
+    # v2.9.1 (B1): a leading read verb with an OUTPUT REDIRECT is a write —
+    # `cat >> docs/FEEDBACK.md << EOF` matched the fast path via its leading
+    # `cat` and slipped the armed gate. QA H-3 corrected the semantics: the
+    # ONLY fast-path-legal redirect forms are `2>/dev/null` and `2>&1`
+    # (discard/merge — no file touched); `2>file` and `2>>file` WRITE a file
+    # and disqualify like any other `>`. Implementation: strip the two legal
+    # forms, then any remaining `>` disqualifies. Bounded by the COMMAND
+    # extraction's escaped-quote truncation (QA H-1, pre-existing F-M365
+    # class — extraction fix queued with its own red tests).
+    REDIR_CHECK=$(printf '%s' "${COMMAND}" | sed -e 's|2>/dev/null||g' -e 's|2>&1||g')
+    if printf '%s' "${COMMAND}" | grep -qE '^[[:space:]]*(cat|ls|grep|rg|find|head|tail|wc|pwd|which|echo|env|node[[:space:]]+--version|git[[:space:]]+(status|diff|log|show|branch|remote|rev-parse|ls-files|for-each-ref|show-ref|worktree[[:space:]]+list|stash[[:space:]]+list|blame|describe))([[:space:]]|$)' \
+       && ! printf '%s' "${REDIR_CHECK}" | grep -q '>'; then
+      allow
+    fi
+    # v2.9.1 (BUG 2026-08-17): the inline token is honored ONLY in variable-
+    # assignment position at the START of the command (optionally preceded by
+    # other leading assignments). The 2.9.0 substring scan matched the token
+    # ANYWHERE in the payload, so documentation that merely MENTIONED the
+    # grammar (a FEEDBACK entry describing an authorized bypass) logged 2
+    # phantom bypasses and slipped the armed gate — polluting the bypass-rate
+    # telemetry configure-project-gates scores on. JSON string values cannot
+    # carry raw newlines, so ^ anchors the true command start.
+    if printf '%s' "${COMMAND}" | grep -qE '^[[:space:]]*([A-Za-z_][A-Za-z_0-9]*=[^[:space:]]*[[:space:]]+)*PF_BYPASS=tier-selection([[:space:]]|$)'; then
+      log_bypass "tier-selection" "inline command-prefix bypass"
+      check_active_gates_for_file_write
+      allow
+    fi
+  fi
+
+  # Auto-allow framework workflow paths
+  if [ -n "${FILE_PATH_NORM}" ]; then
+    case "${FILE_PATH_NORM}" in
+      */.framework-state/*|*/docs/*|*/.claude-plugin/*)
+        # Still apply active-gates check (some configurable gates may target docs paths)
+        check_active_gates_for_file_write
+        allow
+        ;;
+    esac
+  fi
+
+  # PF_BYPASS per-rule
+  if [ "${PF_BYPASS:-}" = "tier-selection" ]; then
+    log_bypass "tier-selection" "explicit bypass"
+    check_active_gates_for_file_write
+    allow
+  fi
+
+  # No user prompt yet — allow
+  if [ -z "${LAST_USER_PROMPT_TS}" ]; then
+    check_active_gates_for_file_write
+    allow
+  fi
+
+  # Last human prompt was NOT task-shaped — gate stays disarmed (v2.7.0)
+  if [ "${LAST_PROMPT_TASK_SHAPE}" = "false" ]; then
+    check_active_gates_for_file_write
+    allow
+  fi
+
+  # tier-selection at-or-after last user prompt — allow
+  if [ -n "${TIER_SELECTION_TS}" ]; then
+    if [[ "${TIER_SELECTION_TS}" > "${LAST_USER_PROMPT_TS}" ]] || [[ "${TIER_SELECTION_TS}" == "${LAST_USER_PROMPT_TS}" ]]; then
+      check_active_gates_for_file_write
+      allow
+    fi
+  fi
+
+  # tier-selection not fired since last task-shaped prompt → deny with the questions
+  deny "tier-selection gate (task-shaped prompt, not yet classified). Answer before mutating: (1) which cycle — build/debug/research/refactor/security-audit/performance/migration/postmortem? (2) which tier — what is the blast radius of the ROOT CAUSE, not the symptom? (3) does the thing you are about to build already exist? Invoke production-framework:tier-selection to classify (unlocks this gate). Bypass: prefix the command itself with PF_BYPASS=tier-selection (assignment position at command start; mentioning the token elsewhere does nothing)." "tier-selection"
+fi
+
+# =============================================================================
+# Default: allow unmatched cases
+# =============================================================================
+allow

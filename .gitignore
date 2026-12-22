@@ -1,0 +1,14 @@
+.worktrees/
+.private-journal/
+.claude/
+.DS_Store
+node_modules/
+inspo
+triage/
+
+# Runtime test + observability artifacts written by hooks (per-project).
+# v2.7.0 (FRICTION-41): active-gates.yaml is CONFIG, not runtime state — it is
+# the per-project gate contract the hook reads on every PreToolUse. It must be
+# committed, or every fresh clone / second machine silently runs floor-only.
+.framework-state/*
+!.framework-state/active-gates.yaml

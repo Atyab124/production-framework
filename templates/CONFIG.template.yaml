@@ -1,0 +1,33 @@
+# CONFIG.yaml — production-framework per-project path indirection (F-V5).
+# v2.7.0: this template finally SHIPS — the indirection was load-bearing in two
+# skills (using-production-framework, cto-mode) with no schema anywhere
+# (2026-07-03 audit, drift item 9).
+#
+# Copy to the project root as CONFIG.yaml. Every framework skill/agent that
+# references a canonical path resolves it through this file first; the values
+# below are the defaults used when CONFIG.yaml is absent.
+
+# --- File-path indirection ---------------------------------------------------
+file_paths:
+  project_plan: "docs/PROJECT-PLAN.md"        # e.g. docs/ACME-PLAN.md
+  stack_patterns: "docs/STACK-PATTERNS.md"
+  feedback_log: "docs/FEEDBACK.md"
+  incidents_log: "docs/incidents.md"          # Section-J narrative sidecar (claude-md-design)
+  cycle_state: "docs/cycle-state.md"
+
+# --- Gate trigger path remapping (configure-project-gates reads this) ---------
+trigger_path_overrides:
+  competitors_doc: "docs/COMPETITORS.md"
+  stack_patterns: "docs/STACK-PATTERNS.md"
+  feedback_log: "docs/FEEDBACK.md"
+
+# --- Worktree preflight (§5.2 — user-controlled-artifact allowlist) ----------
+# Untracked paths matching these globs do NOT count as dirty state for the
+# worktree-preflight gate (user-stash artifacts the CTO must not touch).
+worktree:
+  user_controlled_patterns:
+    - "MUST/**"
+    - "inspo/**"
+
+# --- QA cadence (writing-handover) --------------------------------------------
+qa_cadence: "rolling-single-doc"              # or "per-wave"

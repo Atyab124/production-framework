@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# =============================================================================
+# stop — Production Framework v2.7.0 hook (NEW) + v2.8.0 escalation
+#
+# PURPOSE: close the write-only-telemetry loop (2026-07-03 audit NOTE-49).
+# decision-log.jsonl + trigger-audit.jsonl accumulate exactly the data needed
+# to answer "which questions were never asked before which failures?" — but
+# nothing consumed them. This hook fires on Stop (main agent finished a turn)
+# and, ONLY when new gate events landed since the last digest, injects a
+# 1-4 line delta summary. Silent turns stay silent.
+#
+# v2.8.0 (U-12, feedback-loop-escalation): the digest's "log durable friction
+# to docs/FEEDBACK.md" line was a nudge with no floor under it — the exact
+# discretionary-judgment gap the framework exists to close. Now gate pressure
+# (denies + bypasses) is accumulated per FEEDBACK.md-modification window in
+# .framework-state/feedback-pressure.json; past threshold (>=3 bypasses OR
+# >=10 denies with zero new FEEDBACK entries) the Stop is BLOCKED once with a
+# triage instruction. Writing anything to docs/FEEDBACK.md resets the window
+# (mtime-keyed). stop_hook_active:true input suppresses re-blocking (loop
+# safety per Anthropic hook contract); kill switch honored.
+#
+# SIDE-EFFECT CONTRACT (FP-21): this hook touches NOTHING outside
+# .framework-state/. No node_modules, no lockfiles, no build caches — a stop
+# hook is bookkeeping, never in the project runtime's critical path.
+#
+# CITATIONS (binding rule):
+#   - SP/in-repo precedent: hooks/subagent-stop additionalContext injection
+#     (same mechanism, different event).
+#   - Google SRE Workbook, Error Budget Policy / DORA feedback loops — gates
+#     without consumption telemetry cannot be tuned; configure-project-gates
+#     Phase 4 already mines decision-log on re-runs, this surfaces the same
+#     signal continuously.
+#   - v2.8.0 escalation: Anthropic Claude Code hooks reference
+#     (code.claude.com/docs/en/hooks, verified 2026-07-03) — Stop hook
+#     '"decision": "block" prevents Claude from stopping... populate reason';
+#     'stop_hook_active ... check this value or process the transcript to
+#     prevent Claude Code from running indefinitely'. In-repo precedent:
+#     active-gates-fresh (v2.4.0) already keys staleness to FEEDBACK.md mtime;
+#     U-10 (agent-output-file-landed) already uses stop-time decision:block.
+# =============================================================================
+
+set -euo pipefail
+
+INPUT=$(cat 2>/dev/null || echo "")
+
+PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+STATE_DIR="${PROJECT_DIR}/.framework-state"
+DECISION_LOG="${STATE_DIR}/decision-log.jsonl"
+CURSOR_FILE="${STATE_DIR}/stop-digest-cursor"
+
+[ -f "${DECISION_LOG}" ] || exit 0
+mkdir -p "${STATE_DIR}" 2>/dev/null || true
+
+TOTAL_LINES=$(wc -l < "${DECISION_LOG}" 2>/dev/null | tr -d '[:space:]' || echo 0)
+LAST_SEEN=0
+[ -f "${CURSOR_FILE}" ] && LAST_SEEN=$(tr -d '[:space:]' < "${CURSOR_FILE}" 2>/dev/null || echo 0)
+case "${LAST_SEEN}" in (*[!0-9]*|'') LAST_SEEN=0 ;; esac
+
+# Nothing new (or log rotated/shrunk — resync silently)
+if [ "${TOTAL_LINES}" -le "${LAST_SEEN}" ]; then
+  printf '%s' "${TOTAL_LINES}" > "${CURSOR_FILE}"
+  exit 0
+fi
+
+NEW_EVENTS=$(tail -n "+$((LAST_SEEN + 1))" "${DECISION_LOG}" 2>/dev/null || echo "")
+printf '%s' "${TOTAL_LINES}" > "${CURSOR_FILE}"
+[ -z "${NEW_EVENTS}" ] && exit 0
+
+DENIES=$(printf '%s\n' "${NEW_EVENTS}" | grep -c '"decision":"deny"' || true)
+WARNS=$(printf '%s\n' "${NEW_EVENTS}" | grep -c '"decision":"warn"' || true)
+BYPASSES=$(printf '%s\n' "${NEW_EVENTS}" | grep -c '"decision":"bypass"' || true)
+TOTAL_NEW=$((DENIES + WARNS + BYPASSES))
+[ "${TOTAL_NEW}" -eq 0 ] && exit 0
+
+# Top gates by event count (max 3, comma-joined)
+TOP_GATES=$(printf '%s\n' "${NEW_EVENTS}" \
+  | grep -oE '"gate":"[^"]*"' \
+  | sed 's/"gate":"//; s/"$//' \
+  | sort | uniq -c | sort -rn | head -3 \
+  | awk '{printf "%s%s(x%s)", (NR>1?", ":""), $2, $1}' || echo "")
+
+DIGEST="PF gate digest (this turn): ${DENIES} denied, ${WARNS} warned, ${BYPASSES} bypassed — ${TOP_GATES}. A deny you bypassed = a question worth answering; recurring denies on legitimate work = a gate worth retuning (configure-project-gates). Log durable friction to docs/FEEDBACK.md."
+
+# ============================================================================
+# feedback-loop-escalation (U-12, v2.8.0) — universal floor.
+# Pressure window = events since docs/FEEDBACK.md was last modified. Any
+# write to FEEDBACK.md advances its mtime past the stored window key, which
+# resets counters. Escalation fires at most once per window, never when
+# stop_hook_active (loop safety), never under the kill switch.
+# ============================================================================
+FLE_BYPASS_THRESHOLD=3
+FLE_DENY_THRESHOLD=10
+FEEDBACK_MD="${PROJECT_DIR}/docs/FEEDBACK.md"
+PRESSURE_FILE="${STATE_DIR}/feedback-pressure.json"
+
+feedback_mtime=0
+if [ -f "${FEEDBACK_MD}" ]; then
+  feedback_mtime=$(stat -c %Y "${FEEDBACK_MD}" 2>/dev/null || date -r "${FEEDBACK_MD}" +%s 2>/dev/null || echo 0)
+fi
+case "${feedback_mtime}" in (*[!0-9]*|'') feedback_mtime=0 ;; esac
+
+p_mtime=0; p_denies=0; p_bypasses=0; p_escalated=0
+if [ -f "${PRESSURE_FILE}" ]; then
+  p_raw=$(cat "${PRESSURE_FILE}" 2>/dev/null || echo "")
+  p_mtime=$(printf '%s' "${p_raw}" | grep -oE '"feedback_mtime":[0-9]+' | grep -oE '[0-9]+' || echo 0)
+  p_denies=$(printf '%s' "${p_raw}" | grep -oE '"denies":[0-9]+' | grep -oE '[0-9]+' || echo 0)
+  p_bypasses=$(printf '%s' "${p_raw}" | grep -oE '"bypasses":[0-9]+' | grep -oE '[0-9]+' || echo 0)
+  case "${p_raw}" in *'"escalated":true'*) p_escalated=1 ;; esac
+fi
+case "${p_mtime}" in (*[!0-9]*|'') p_mtime=0 ;; esac
+case "${p_denies}" in (*[!0-9]*|'') p_denies=0 ;; esac
+case "${p_bypasses}" in (*[!0-9]*|'') p_bypasses=0 ;; esac
+
+# FEEDBACK.md written since window opened -> the loop was fed; reset.
+if [ "${feedback_mtime}" -gt "${p_mtime}" ]; then
+  p_mtime=${feedback_mtime}; p_denies=0; p_bypasses=0; p_escalated=0
+fi
+p_denies=$((p_denies + DENIES))
+p_bypasses=$((p_bypasses + BYPASSES))
+
+STOP_HOOK_ACTIVE=0
+case "${INPUT}" in
+  *'"stop_hook_active":true'*|*'"stop_hook_active": true'*) STOP_HOOK_ACTIVE=1 ;;
+esac
+
+ESCALATE=0
+if [ "${p_escalated}" -eq 0 ] && [ "${STOP_HOOK_ACTIVE}" -eq 0 ] \
+   && [ ! -f "${STATE_DIR}/PF_GATES_DISABLED" ] \
+   && { [ "${p_bypasses}" -ge "${FLE_BYPASS_THRESHOLD}" ] || [ "${p_denies}" -ge "${FLE_DENY_THRESHOLD}" ]; }; then
+  ESCALATE=1
+  p_escalated=1
+fi
+
+es_json="false"; [ "${p_escalated}" -eq 1 ] && es_json="true"
+printf '{"feedback_mtime":%s,"denies":%s,"bypasses":%s,"escalated":%s}\n' \
+  "${p_mtime}" "${p_denies}" "${p_bypasses}" "${es_json}" > "${PRESSURE_FILE}" 2>/dev/null || true
+
+escape_for_json() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+if [ "${ESCALATE}" -eq 1 ]; then
+  REASON="feedback-loop-escalation (U-12): ${p_denies} denies + ${p_bypasses} bypasses accumulated since docs/FEEDBACK.md was last modified — the retuning loop is starving. Before stopping, triage this turn's gate friction into docs/FEEDBACK.md: for each recurring deny or bypass, append either (a) a durable friction entry (what fired, on what work, why it was wrong or right), or (b) a one-line dismissal entry ('reviewed <gate> xN — transient, no retune needed'). Any write to docs/FEEDBACK.md resets this gate. Top gates this window: ${TOP_GATES}. This fires once per window; recurring pressure with no triage = configure-project-gates retune candidate."
+  REASON_ESCAPED=$(escape_for_json "${REASON}")
+  if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -z "${COPILOT_CLI:-}" ] && [ -z "${CURSOR_PLUGIN_ROOT:-}" ]; then
+    # Log the escalation itself, then advance the cursor past it so the
+    # gate's own telemetry never feeds back into the next window's pressure.
+    { printf '{"event":"stop","gate":"feedback-loop-escalation","decision":"deny","denies":%s,"bypasses":%s}\n' "${p_denies}" "${p_bypasses}" >> "${STATE_DIR}/decision-log.jsonl"; } 2>/dev/null || true
+    printf '%s' "$((TOTAL_LINES + 1))" > "${CURSOR_FILE}" 2>/dev/null || true
+    printf '{"decision":"block","reason":"%s"}\n' "${REASON_ESCAPED}"
+  else
+    # Non-Claude harnesses: advisory only (block schema unverified there).
+    printf '{"additionalContext":"%s"}\n' "${REASON_ESCAPED}"
+  fi
+  exit 0
+fi
+
+DIGEST_ESCAPED=$(escape_for_json "${DIGEST}")
+
+if [ -n "${CURSOR_PLUGIN_ROOT:-}" ]; then
+  printf '{"additional_context":"%s"}\n' "${DIGEST_ESCAPED}"
+elif [ -n "${CLAUDE_PLUGIN_ROOT:-}" ] && [ -z "${COPILOT_CLI:-}" ]; then
+  printf '{"hookSpecificOutput":{"hookEventName":"Stop","additionalContext":"%s"}}\n' "${DIGEST_ESCAPED}"
+else
+  printf '{"additionalContext":"%s"}\n' "${DIGEST_ESCAPED}"
+fi
+
+exit 0
